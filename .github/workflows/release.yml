@@ -2,8 +2,6 @@ name: Release
 run-name: Release ${{ inputs.tag || 'latest' }}
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -32,7 +30,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Free disk space without removing required Android SDK/NDK packages
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet
@@ -42,7 +39,6 @@ jobs:
           sudo docker system prune -a --volumes -f || true
           df -h
 
-      # Checkout our repository to access workflow scripts and actions
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -60,7 +56,6 @@ jobs:
 
           tag="${{ inputs.tag }}"
 
-          # در صورتی که تگ مشخص نشده باشد، آخرین ریلیز یا تگ رسمی مخزن اصلی را پیدا می‌کند
           if [ -z "$tag" ]; then
             tag="$(gh release view -R WhiteDNS/WhiteAestherMobile --json tagName -q .tagName 2>/dev/null || true)"
             if [ -z "$tag" ]; then
@@ -68,11 +63,10 @@ jobs:
             fi
           fi
 
-          echo "Target ref/tag resolved: $tag"
+          echo "Target tag resolved: $tag"
           git checkout -B sync-upstream "$tag"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
-      # Determine target version details and check pre-release status from upstream
       - name: Resolve the version
         id: version
         shell: bash
@@ -90,7 +84,6 @@ jobs:
             name="${tag#v}"
           fi
 
-          # بررسی وضعیت Pre-release از مخزن اصلی
           is_prerelease="false"
           if gh release view "$tag" -R WhiteDNS/WhiteAestherMobile >/dev/null 2>&1; then
             is_prerelease="$(gh release view "$tag" -R WhiteDNS/WhiteAestherMobile --json isPrerelease -q .isPrerelease)"
@@ -111,12 +104,11 @@ jobs:
           echo "code=$((100000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_OUTPUT"
           echo "Resolved version: ${name} (Tag: ${tag}, Pre-release: ${is_prerelease})"
 
-      # Install exact NDK versions needed by the Rust build tasks
       - name: Install Android NDKs
         run: |
           echo "y" | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "ndk;27.3.13750724" "ndk;29.0.14206865"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/29.0.14206865" >> $GITHUB_ENV
-          echo "NDK_HOME=${ANDROID_HOME}/ndk/29.0.14206865" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       - uses: ./.github/actions/android-toolchain
 
@@ -160,16 +152,16 @@ jobs:
           cargo test --manifest-path native/aether/aether/Cargo.toml --locked --lib -- --test-threads=1
           cargo test --manifest-path native/android-bridge/Cargo.toml --locked
 
-      # Grant executable permission to gradlew script
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
       - name: Test and lint Android
         run: ./gradlew testStableDebugUnitTest lintStableRelease
 
+      # Uses latest stable Go (or meets >= 1.25 as specified by upstream author)
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version: "stable"
           cache: false
 
       - name: Build the exit chain engine
@@ -188,7 +180,11 @@ jobs:
           ./native/tor/setup.ps1
           ./native/tor/build.ps1
 
-      # Build APKs and Bundle with JVM memory boundaries
+      # Synced from upstream: Worker engine build
+      - name: Build the Worker engine
+        shell: pwsh
+        run: ./native/xray/build.ps1
+
       - name: Build signed APKs and bundle
         shell: bash
         run: |
@@ -225,6 +221,7 @@ jobs:
             jar tf "$apk" | grep -F "lib/${abi}/libwhiteaesther_core.so"
             test "$(jar tf "$apk" | grep -c '^lib/.*/libwhiteaesther_core\.so$')" -eq 1
             jar tf "$apk" | grep -F "lib/${abi}/libwhiteaestherchain.so"
+            jar tf "$apk" | grep -F "lib/${abi}/libwhiteaesther_xray.so"
             jar tf "$apk" | grep -F "lib/${abi}/libgojni.so"
             jar tf "$apk" | grep -qF "assets/psiphon_server_entries.txt"
             jar tf "$apk" | grep -F "lib/${abi}/libtor.so"
@@ -239,7 +236,7 @@ jobs:
           "$signer" verify --verbose "$universal"
           python3 tools/verify_native_dependencies.py \
             --ndk "${ANDROID_HOME}/ndk/29.0.14206865" "$universal"
-          for lib in libwhiteaesther_core libwhiteaestherchain libgojni libtor liblyrebird libsnowflake; do
+          for lib in libwhiteaesther_core libwhiteaestherchain libwhiteaesther_xray libgojni libtor liblyrebird libsnowflake; do
             test "$(jar tf "$universal" | grep -c "^lib/.*/${lib}\.so$")" -eq 3
           done
           jar tf "$universal" | grep -qF "assets/psiphon_server_entries.txt"
@@ -261,7 +258,7 @@ jobs:
           jarsigner -verify "$aab"
           python3 tools/verify_native_dependencies.py \
             --ndk "${ANDROID_HOME}/ndk/29.0.14206865" "$aab"
-          for lib in libwhiteaesther_core libwhiteaestherchain libgojni libtor liblyrebird libsnowflake; do
+          for lib in libwhiteaesther_core libwhiteaestherchain libwhiteaesther_xray libgojni libtor liblyrebird libsnowflake; do
             test "$(unzip -l "$aab" | grep -c "base/lib/.*/${lib}\.so$")" -eq 3
           done
           unzip -l "$aab" | grep -qF "psiphon_server_entries.txt"
@@ -269,7 +266,6 @@ jobs:
 
           cd release-assets && sha256sum ./*.apk ./*.aab > SHA256SUMS
 
-      # Ensure tag exists locally and publish/update the release on YOUR GitHub repository
       - name: Publish the release
         shell: bash
         env:
@@ -281,19 +277,16 @@ jobs:
           title="WhiteAestherMobile ${tag}"
           is_prerelease="${{ steps.version.outputs.is_prerelease }}"
 
-          # ساخت و پوش تگ به مخزن شما در صورت عدم وجود
           if ! git rev-parse "$tag" >/dev/null 2>&1; then
             git tag "$tag"
             git push origin "$tag" || true
           fi
 
-          # تنظیم پرچم pre-release یا latest
           RELEASE_FLAGS="--latest"
           if [ "$is_prerelease" = "true" ]; then
             RELEASE_FLAGS="--prerelease"
           fi
 
-          # دانلود توضیحات رسمی از مخزن اصلی (در صورت وجود)
           NOTES_FILE="/tmp/upstream_notes.md"
           if gh release view "$tag" -R WhiteDNS/WhiteAestherMobile --json body -q .body > "$NOTES_FILE" 2>/dev/null && [ -s "$NOTES_FILE" ]; then
             echo "Fetched official release notes from upstream."
@@ -301,7 +294,6 @@ jobs:
             NOTES_FILE=""
           fi
 
-          # ساخت یا به‌روزرسانی Release در مخزن خودتان
           if gh release view "$tag" -R "$GH_REPO" >/dev/null 2>&1; then
             echo "Updating existing release $tag..."
             gh release edit "$tag" -R "$GH_REPO" --title "$title" $RELEASE_FLAGS ${NOTES_FILE:+--notes-file "$NOTES_FILE"}
