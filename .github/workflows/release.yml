@@ -161,7 +161,7 @@ jobs:
       # Uses latest stable Go (or meets >= 1.25 as specified by upstream author)
       - uses: actions/setup-go@v5
         with:
-          go-version: "stable"
+          go-version: "1.26"
           cache: false
 
       - name: Build the exit chain engine
