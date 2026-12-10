@@ -44,7 +44,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Fetch latest changes and resolve target tag from upstream WhiteDNS/WhiteAestherMobile
       - name: Sync latest code from upstream
         id: sync
         env:
@@ -72,6 +71,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="${{ steps.sync.outputs.tag }}"
@@ -96,6 +96,13 @@ jobs:
 
           if [[ "${{ inputs.quiet }}" == "true" ]]; then
             is_prerelease="true"
+          fi
+
+          # If the release tag already exists in this repository, append a build suffix to avoid collisions
+          if gh release view "$tag" -R "$GH_REPO" >/dev/null 2>&1; then
+            echo "Tag $tag already exists in $GH_REPO. Appending build suffix..."
+            tag="${tag}-build.${GITHUB_RUN_NUMBER}"
+            name="${name}-build.${GITHUB_RUN_NUMBER}"
           fi
 
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
@@ -158,7 +165,6 @@ jobs:
       - name: Test and lint Android
         run: ./gradlew testStableDebugUnitTest lintStableRelease
 
-      # Uses latest stable Go (or meets >= 1.25 as specified by upstream author)
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
@@ -180,7 +186,6 @@ jobs:
           ./native/tor/setup.ps1
           ./native/tor/build.ps1
 
-      # Synced from upstream: Worker engine build
       - name: Build the Worker engine
         shell: pwsh
         run: ./native/xray/build.ps1
@@ -279,16 +284,18 @@ jobs:
 
           if ! git rev-parse "$tag" >/dev/null 2>&1; then
             git tag "$tag"
-            git push origin "$tag" || true
+            git push origin "$tag" --force || true
           fi
 
-          RELEASE_FLAGS="--latest"
           if [ "$is_prerelease" = "true" ]; then
             RELEASE_FLAGS="--prerelease"
+          else
+            RELEASE_FLAGS="--prerelease=false --latest"
           fi
 
           NOTES_FILE="/tmp/upstream_notes.md"
-          if gh release view "$tag" -R WhiteDNS/WhiteAestherMobile --json body -q .body > "$NOTES_FILE" 2>/dev/null && [ -s "$NOTES_FILE" ]; then
+          upstream_tag="${{ steps.sync.outputs.tag }}"
+          if gh release view "$upstream_tag" -R WhiteDNS/WhiteAestherMobile --json body -q .body > "$NOTES_FILE" 2>/dev/null && [ -s "$NOTES_FILE" ]; then
             echo "Fetched official release notes from upstream."
           else
             NOTES_FILE=""
