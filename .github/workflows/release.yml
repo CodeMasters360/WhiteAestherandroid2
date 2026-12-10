@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (optional: leave blank to auto-detect latest upstream tag or commit)"
+        description: "Release tag (optional: leave blank to auto-detect latest upstream tag or release)"
         required: false
         default: ""
       quiet:
-        description: "Publish as prerelease"
+        description: "Force publish as prerelease"
         type: boolean
         default: false
 
@@ -48,16 +48,68 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Fetch latest changes directly from upstream WhiteDNS/WhiteAestherMobile
+      # Fetch latest changes and resolve target tag from upstream WhiteDNS/WhiteAestherMobile
       - name: Sync latest code from upstream
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           git remote add upstream https://github.com/WhiteDNS/WhiteAestherMobile.git || true
           git fetch upstream --tags --force
-          UPSTREAM_REF="upstream/main"
-          if [ -n "${{ inputs.tag }}" ]; then
-            UPSTREAM_REF="${{ inputs.tag }}"
+
+          tag="${{ inputs.tag }}"
+
+          # در صورتی که تگ مشخص نشده باشد، آخرین ریلیز یا تگ رسمی مخزن اصلی را پیدا می‌کند
+          if [ -z "$tag" ]; then
+            tag="$(gh release view -R WhiteDNS/WhiteAestherMobile --json tagName -q .tagName 2>/dev/null || true)"
+            if [ -z "$tag" ]; then
+              tag="$(git tag -l "v*" --sort=-v:refname | head -n 1)"
+            fi
           fi
-          git checkout -B sync-upstream "$UPSTREAM_REF"
+
+          echo "Target ref/tag resolved: $tag"
+          git checkout -B sync-upstream "$tag"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      # Determine target version details and check pre-release status from upstream
+      - name: Resolve the version
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.sync.outputs.tag }}"
+
+          if [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?)$ ]]; then
+            name="${BASH_REMATCH[1]}"
+          elif [[ "$tag" =~ ^preview-([0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+)$ ]]; then
+            name="${BASH_REMATCH[1]}"
+          else
+            name="${tag#v}"
+          fi
+
+          # بررسی وضعیت Pre-release از مخزن اصلی
+          is_prerelease="false"
+          if gh release view "$tag" -R WhiteDNS/WhiteAestherMobile >/dev/null 2>&1; then
+            is_prerelease="$(gh release view "$tag" -R WhiteDNS/WhiteAestherMobile --json isPrerelease -q .isPrerelease)"
+            echo "Upstream pre-release status: ${is_prerelease}"
+          else
+            if [[ "${{ inputs.quiet }}" == "true" || "$tag" == preview-* || "$name" == *-* ]]; then
+              is_prerelease="true"
+            fi
+          fi
+
+          if [[ "${{ inputs.quiet }}" == "true" ]]; then
+            is_prerelease="true"
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
+          echo "code=$((100000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${name} (Tag: ${tag}, Pre-release: ${is_prerelease})"
 
       # Install exact NDK versions needed by the Rust build tasks
       - name: Install Android NDKs
@@ -114,36 +166,6 @@ jobs:
 
       - name: Test and lint Android
         run: ./gradlew testStableDebugUnitTest lintStableRelease
-
-      # Determine target version tag even if none was provided
-      - name: Resolve the version
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${{ inputs.tag }}"
-
-          # If no tag was provided, find the latest upstream tag or generate a fallback
-          if [ -z "$tag" ]; then
-            latest_tag=$(git describe --tags --abbrev=0 upstream/main 2>/dev/null || true)
-            if [ -n "$latest_tag" ]; then
-              tag="$latest_tag"
-            else
-              tag="v1.0.$(date +'%Y%m%d%H%M')"
-            fi
-          fi
-
-          if [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?)$ ]]; then
-            name="${BASH_REMATCH[1]}"
-          elif [[ "$tag" =~ ^preview-([0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+)$ ]]; then
-            name="${BASH_REMATCH[1]}"
-          else
-            name="${tag#v}"
-          fi
-
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "name=${name}" >> "$GITHUB_OUTPUT"
-          echo "code=$((100000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v5
         with:
@@ -256,25 +278,48 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ steps.version.outputs.tag }}"
+          title="WhiteAestherMobile ${tag}"
+          is_prerelease="${{ steps.version.outputs.is_prerelease }}"
 
-          # Create local git tag and push it to YOUR repo if missing
+          # ساخت و پوش تگ به مخزن شما در صورت عدم وجود
           if ! git rev-parse "$tag" >/dev/null 2>&1; then
             git tag "$tag"
             git push origin "$tag" || true
           fi
 
-          quiet=""
-          if [[ "${{ inputs.quiet }}" == "true" || "$tag" == preview-* || "${{ steps.version.outputs.name }}" == *-* ]]; then
-            quiet="--prerelease --latest=false"
+          # تنظیم پرچم pre-release یا latest
+          RELEASE_FLAGS="--latest"
+          if [ "$is_prerelease" = "true" ]; then
+            RELEASE_FLAGS="--prerelease"
           fi
 
-          # Target your repository explicitly using -R / --repo
+          # دانلود توضیحات رسمی از مخزن اصلی (در صورت وجود)
+          NOTES_FILE="/tmp/upstream_notes.md"
+          if gh release view "$tag" -R WhiteDNS/WhiteAestherMobile --json body -q .body > "$NOTES_FILE" 2>/dev/null && [ -s "$NOTES_FILE" ]; then
+            echo "Fetched official release notes from upstream."
+          else
+            NOTES_FILE=""
+          fi
+
+          # ساخت یا به‌روزرسانی Release در مخزن خودتان
           if gh release view "$tag" -R "$GH_REPO" >/dev/null 2>&1; then
-            if [[ -n "$quiet" ]]; then
-              gh release edit "$tag" -R "$GH_REPO" $quiet
-            fi
+            echo "Updating existing release $tag..."
+            gh release edit "$tag" -R "$GH_REPO" --title "$title" $RELEASE_FLAGS ${NOTES_FILE:+--notes-file "$NOTES_FILE"}
             gh release upload "$tag" release-assets/* -R "$GH_REPO" --clobber
           else
-            gh release create "$tag" release-assets/* \
-              -R "$GH_REPO" --generate-notes --title "WhiteAestherMobile $tag" $quiet
+            echo "Creating new release for $tag with $RELEASE_FLAGS..."
+            if [ -n "$NOTES_FILE" ]; then
+              gh release create "$tag" release-assets/* \
+                -R "$GH_REPO" \
+                --title "$title" \
+                --notes-file "$NOTES_FILE" \
+                $RELEASE_FLAGS
+            else
+              gh release create "$tag" release-assets/* \
+                -R "$GH_REPO" \
+                --title "$title" \
+                --generate-notes \
+                $RELEASE_FLAGS
+            fi
           fi
+          echo "Release ${tag} successfully published!"
