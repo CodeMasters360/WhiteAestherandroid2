@@ -482,26 +482,7 @@ jobs:
             exit 0
           fi
 
-          git remote add upstream "$UPSTREAM_URL" || true
-          if git ls-remote --exit-code --tags upstream "refs/tags/$UPSTREAM_TAG" >/dev/null 2>&1; then
-            git fetch --no-tags upstream "refs/tags/$UPSTREAM_TAG"
-          else
-            git fetch --no-tags upstream
-          fi
-
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            remote_sha="$(git ls-remote --tags origin "refs/tags/$TAG^{}" | awk '{print $1}')"
-            if [[ -z "$remote_sha" ]]; then
-              remote_sha="$(git ls-remote --tags origin "refs/tags/$TAG" | awk '{print $1}')"
-            fi
-            if [[ "$remote_sha" != "$SOURCE_COMMIT" ]]; then
-              echo "::error::Tag $TAG already exists on origin and points to a different commit ($remote_sha != $SOURCE_COMMIT)."
-              exit 1
-            fi
-          else
-            git tag "$TAG" "$SOURCE_COMMIT"
-            git push origin "refs/tags/$TAG"
-          fi
+        
 
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Updating existing release $TAG..."
@@ -511,7 +492,7 @@ jobs:
             echo "Creating new release for $TAG..."
             gh release create "$TAG" release-assets/* \
               --repo "$GITHUB_REPOSITORY" \
-              --verify-tag \
+              --target "$GITHUB_SHA" \
               --title "$title" \
               "${notes_args[@]}" \
               "${release_flags[@]}"
