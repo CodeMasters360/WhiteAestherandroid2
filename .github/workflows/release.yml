@@ -1,5 +1,6 @@
 name: Release
-run-name: Release ${{ inputs.tag || 'latest' }}
+run-name: >-
+  ${{ format('{0} · {1}', inputs.draft && 'draft' || 'release', inputs.tag || 'latest') }}
 
 on:
   workflow_dispatch:
@@ -12,23 +13,108 @@ on:
         description: "Force publish as prerelease"
         type: boolean
         default: false
+      draft:
+        description: "Build a draft release without creating a tag"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
 
 env:
   ANDROID_BUILD_TOOLS: "36.0.0"
 
 jobs:
-  publish:
-    name: Build signed APKs and publish the release
+  plan:
+    name: Resolve upstream release version
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
+      upstream_sha: ${{ steps.plan.outputs.upstream_sha }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      version_code: ${{ steps.plan.outputs.version_code }}
+      is_prerelease: ${{ steps.plan.outputs.is_prerelease }}
+    steps:
+      - id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          QUIET: ${{ inputs.quiet }}
+          UPSTREAM_REPO: "WhiteDNS/WhiteAestherMobile"
+          UPSTREAM_URL: "https://github.com/WhiteDNS/WhiteAestherMobile.git"
+        run: |
+          set -euo pipefail
+
+          upstream_tag="$REQUESTED_TAG"
+          if [[ -z "$upstream_tag" ]]; then
+            upstream_tag="$(gh release view -R "$UPSTREAM_REPO" --json tagName -q .tagName 2>/dev/null || true)"
+            if [[ -z "$upstream_tag" ]]; then
+              upstream_tag="$(git ls-remote --tags --refs "$UPSTREAM_URL" 'refs/tags/v*' \
+                | awk '{print $2}' | sed 's|^refs/tags/||' | sort -V | tail -n 1)"
+            fi
+          fi
+
+          if [[ -z "$upstream_tag" ]]; then
+            echo "::error::Could not resolve an upstream tag from $UPSTREAM_REPO."
+            exit 1
+          fi
+
+          upstream_sha="$(git ls-remote --tags "$UPSTREAM_URL" "refs/tags/${upstream_tag}^{}" | awk '{print $1}')"
+          if [[ -z "$upstream_sha" ]]; then
+            upstream_sha="$(git ls-remote --tags "$UPSTREAM_URL" "refs/tags/${upstream_tag}" | awk '{print $1}')"
+          fi
+
+          if [[ "$upstream_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+          elif [[ "$upstream_tag" =~ ^preview-([0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+          else
+            version="${upstream_tag#v}"
+          fi
+
+          is_prerelease="false"
+          if gh release view "$upstream_tag" -R "$UPSTREAM_REPO" >/dev/null 2>&1; then
+            is_prerelease="$(gh release view "$upstream_tag" -R "$UPSTREAM_REPO" --json isPrerelease -q .isPrerelease)"
+            echo "Upstream pre-release status: ${is_prerelease}"
+          elif [[ "$upstream_tag" == preview-* || "$version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          if [[ "$QUIET" == "true" ]]; then
+            is_prerelease="true"
+          fi
+
+          tag="$upstream_tag"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Tag $tag already exists in $GITHUB_REPOSITORY. Appending build suffix..."
+            tag="${tag}-build.${GITHUB_RUN_NUMBER}"
+            version="${version}-build.${GITHUB_RUN_NUMBER}"
+          fi
+
+          {
+            printf 'upstream_tag=%s\n' "$upstream_tag"
+            printf 'upstream_sha=%s\n' "$upstream_sha"
+            printf 'tag=%s\n' "$tag"
+            printf 'version=%s\n' "$version"
+            printf 'version_code=%s\n' "$((100000 + GITHUB_RUN_NUMBER))"
+            printf 'is_prerelease=%s\n' "$is_prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved version: ${version} (Upstream: ${upstream_tag}, Tag: ${tag}, Pre-release: ${is_prerelease})"
+
+  android:
+    name: Test and build signed APKs and bundle
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    permissions:
-      contents: write
+    outputs:
+      source_commit: ${{ steps.sync.outputs.sha }}
     steps:
       - name: Free disk space
         run: |
@@ -40,84 +126,36 @@ jobs:
           df -h
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Sync latest code from upstream
         id: sync
         env:
-          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.upstream_sha }}
         run: |
           set -euo pipefail
           git remote add upstream https://github.com/WhiteDNS/WhiteAestherMobile.git || true
           git fetch upstream --tags --force
-
-          tag="${{ inputs.tag }}"
-
-          if [ -z "$tag" ]; then
-            tag="$(gh release view -R WhiteDNS/WhiteAestherMobile --json tagName -q .tagName 2>/dev/null || true)"
-            if [ -z "$tag" ]; then
-              tag="$(git tag -l "v*" --sort=-v:refname | head -n 1)"
-            fi
-          fi
-
-          echo "Target tag resolved: $tag"
-          git checkout -B sync-upstream "$tag"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-
-      - name: Resolve the version
-        id: version
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          tag="${{ steps.sync.outputs.tag }}"
-
-          if [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?)$ ]]; then
-            name="${BASH_REMATCH[1]}"
-          elif [[ "$tag" =~ ^preview-([0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+)$ ]]; then
-            name="${BASH_REMATCH[1]}"
+          if [[ -n "$UPSTREAM_SHA" ]]; then
+            git checkout -B sync-upstream "$UPSTREAM_SHA"
           else
-            name="${tag#v}"
+            git checkout -B sync-upstream "$UPSTREAM_TAG"
           fi
-
-          is_prerelease="false"
-          if gh release view "$tag" -R WhiteDNS/WhiteAestherMobile >/dev/null 2>&1; then
-            is_prerelease="$(gh release view "$tag" -R WhiteDNS/WhiteAestherMobile --json isPrerelease -q .isPrerelease)"
-            echo "Upstream pre-release status: ${is_prerelease}"
-          else
-            if [[ "${{ inputs.quiet }}" == "true" || "$tag" == preview-* || "$name" == *-* ]]; then
-              is_prerelease="true"
-            fi
-          fi
-
-          if [[ "${{ inputs.quiet }}" == "true" ]]; then
-            is_prerelease="true"
-          fi
-
-          # If the release tag already exists in this repository, append a build suffix to avoid collisions
-          if gh release view "$tag" -R "$GH_REPO" >/dev/null 2>&1; then
-            echo "Tag $tag already exists in $GH_REPO. Appending build suffix..."
-            tag="${tag}-build.${GITHUB_RUN_NUMBER}"
-            name="${name}-build.${GITHUB_RUN_NUMBER}"
-          fi
-
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "name=${name}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
-          echo "code=$((100000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_OUTPUT"
-          echo "Resolved version: ${name} (Tag: ${tag}, Pre-release: ${is_prerelease})"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Install Android NDKs
         run: |
-          echo "y" | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "ndk;27.3.13750724" "ndk;29.0.14206865"
+          echo "y" | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.3.13750724" "ndk;29.0.14206865"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
           echo "NDK_HOME=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       - uses: ./.github/actions/android-toolchain
+        with:
+          rust-components: rustfmt, clippy
 
       - name: Restore the signing key
         shell: bash
@@ -137,15 +175,18 @@ jobs:
 
           printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode \
             > "$RUNNER_TEMP/release.jks" 2>/dev/null || {
-              echo "::error::ANDROID_KEYSTORE_BASE64 is not valid base64."
+              echo "::error::ANDROID_KEYSTORE_BASE64 is not valid base64. Re-set it from the .jks file."
               exit 1
             }
 
           store_password="$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '[:cntrl:]')"
+          key_alias="$(printf '%s' "$KEY_ALIAS" | tr -d '[:cntrl:]')"
+          key_password="$(printf '%s' "$KEY_PASSWORD" | tr -d '[:cntrl:]')"
+          printf '::add-mask::%s\n' "$store_password" "$key_alias" "$key_password"
           {
-            echo "STORE_PASSWORD=${store_password}"
-            echo "KEY_ALIAS_CLEAN=$(printf '%s' "$KEY_ALIAS" | tr -d '[:cntrl:]')"
-            echo "KEY_PASSWORD_CLEAN=$(printf '%s' "$KEY_PASSWORD" | tr -d '[:cntrl:]')"
+            echo "STORE_PASSWORD=$store_password"
+            echo "KEY_ALIAS_CLEAN=$key_alias"
+            echo "KEY_PASSWORD_CLEAN=$key_password"
           } >> "$GITHUB_ENV"
 
           if ! keytool -list -keystore "$RUNNER_TEMP/release.jks" \
@@ -154,20 +195,23 @@ jobs:
             exit 1
           fi
 
-      - name: Test the native bridge
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --manifest-path native/aether/aether/Cargo.toml --check
+          cargo fmt --manifest-path native/android-bridge/Cargo.toml --check
+
+      - name: Test and lint the native bridge
         run: |
           cargo test --manifest-path native/aether/aether/Cargo.toml --locked --lib -- --test-threads=1
           cargo test --manifest-path native/android-bridge/Cargo.toml --locked
+          cargo clippy --manifest-path native/android-bridge/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
-      - name: Test and lint Android
-        run: ./gradlew testStableDebugUnitTest lintStableRelease
-
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
-          go-version: "1.26"
+          go-version: "1.25"
           cache: false
 
       - name: Build the exit chain engine
@@ -190,13 +234,36 @@ jobs:
         shell: pwsh
         run: ./native/xray/build.ps1
 
+      - name: Require an unexpired MASQUE certificate pin
+        run: |
+          rustc --test native/aether/aether/src/consts.rs -o "$RUNNER_TEMP/masque-pins"
+          if ! "$RUNNER_TEMP/masque-pins" --ignored --exact tests::release_requires_unexpired_masque_pin; then
+            python3 .github/scripts/check-masque-certificates.py "$RUNNER_TEMP/masque-pins" 0
+          fi
+
+      - name: Test and lint Android
+        run: ./gradlew testStableDebugUnitTest --rerun lintStableRelease
+
+      - name: Verify Worker engine modes and browser bridge
+        shell: pwsh
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          go -C native/xray build -mod=readonly -trimpath -ldflags '-s -w -checklinkname=0' -o ../../build/worker-engine-test github.com/xtls/xray-core/main
+          if ($LASTEXITCODE -ne 0) { throw 'Worker host build failed' }
+          python3 tools/test_worker_engine.py build/worker-engine-test app/build/worker-config-test
+          if ($LASTEXITCODE -ne 0) { throw 'Worker engine checks failed' }
+
       - name: Build signed APKs and bundle
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_CODE: ${{ needs.plan.outputs.version_code }}
         run: |
           set -euo pipefail
           args=(
-            "-PWHITEAESTHER_VERSION_NAME=${{ steps.version.outputs.name }}"
-            "-PWHITEAESTHER_VERSION_CODE=${{ steps.version.outputs.code }}"
+            "-PWHITEAESTHER_VERSION_NAME=$RELEASE_VERSION"
+            "-PWHITEAESTHER_VERSION_CODE=$RELEASE_CODE"
             "-PWHITEAESTHER_KEYSTORE_PATH=$RUNNER_TEMP/release.jks"
             "-PWHITEAESTHER_KEYSTORE_PASSWORD=$STORE_PASSWORD"
             "-PWHITEAESTHER_KEY_ALIAS=$KEY_ALIAS_CLEAN"
@@ -208,43 +275,70 @@ jobs:
           ./gradlew assembleStableRelease "${args[@]}"
           ./gradlew bundleStableRelease -PWHITEAESTHER_DISABLE_ABI_SPLITS=true "${args[@]}"
 
-      - name: Verify signatures and collect assets
+      - name: Verify APKs, native engines and VPN manifest
         shell: bash
         run: |
           set -euo pipefail
+          apk_dir="app/build/outputs/apk/stable/release"
+          aapt2="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/aapt2"
+          ndk="$ANDROID_HOME/ndk/29.0.14206865"
+          engines=(libwhiteaesther_core libwhiteaestherchain libwhiteaesther_xray libgojni libtor liblyrebird libsnowflake)
+
+          for split in armeabi-v7a arm64-v8a x86_64 universal; do
+            apk="$apk_dir/app-stable-$split-release.apk"
+            test -f "$apk"
+            entries="$(jar tf "$apk")"
+            python3 tools/verify_native_dependencies.py --ndk "$ndk" "$apk"
+            grep -Fxq "assets/psiphon_server_entries.txt" <<< "$entries"
+            if grep -Eq 'lib(quiche|boringtun.*)\.so' <<< "$entries"; then
+              echo "::error::Unexpected dynamically linked engine in $apk."
+              exit 1
+            fi
+
+            abis=("$split")
+            [[ "$split" != universal ]] || abis=(armeabi-v7a arm64-v8a x86_64)
+            for lib in "${engines[@]}"; do
+              for abi in "${abis[@]}"; do
+                grep -Fxq "lib/$abi/$lib.so" <<< "$entries"
+              done
+              test "$(grep -Ec "^lib/[^/]+/$lib\.so$" <<< "$entries")" -eq "${#abis[@]}"
+            done
+            if [[ "$split" != universal ]]; then
+              manifest="$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")"
+              grep -Fq 'AetherVpnService' <<< "$manifest"
+            fi
+          done
+
+      - name: Verify signatures and collect assets
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_CODE: ${{ needs.plan.outputs.version_code }}
+        run: |
+          set -euo pipefail
           mkdir release-assets
-          base="WhiteAestherMobile-${{ steps.version.outputs.name }}"
+          base="WhiteAestherMobile-$RELEASE_VERSION"
           apk_dir="app/build/outputs/apk/stable/release"
           signer="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+          aapt="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/aapt"
+          universal_code=$((RELEASE_CODE * 10))
+          declare -A abi_codes=([armeabi-v7a]=1 [arm64-v8a]=2 [x86_64]=4)
 
           for abi in armeabi-v7a arm64-v8a x86_64; do
             apk="${apk_dir}/app-stable-${abi}-release.apk"
             test -f "$apk"
             "$signer" verify --verbose "$apk"
-            python3 tools/verify_native_dependencies.py \
-              --ndk "${ANDROID_HOME}/ndk/29.0.14206865" "$apk"
-            jar tf "$apk" | grep -F "lib/${abi}/libwhiteaesther_core.so"
-            test "$(jar tf "$apk" | grep -c '^lib/.*/libwhiteaesther_core\.so$')" -eq 1
-            jar tf "$apk" | grep -F "lib/${abi}/libwhiteaestherchain.so"
-            jar tf "$apk" | grep -F "lib/${abi}/libwhiteaesther_xray.so"
-            jar tf "$apk" | grep -F "lib/${abi}/libgojni.so"
-            jar tf "$apk" | grep -qF "assets/psiphon_server_entries.txt"
-            jar tf "$apk" | grep -F "lib/${abi}/libtor.so"
-            jar tf "$apk" | grep -F "lib/${abi}/liblyrebird.so"
-            jar tf "$apk" | grep -F "lib/${abi}/libsnowflake.so"
-            test "$(jar tf "$apk" | grep -c '^lib/.*/libwhiteaestherchain\.so$')" -eq 1
+            badging="$("$aapt" dump badging "$apk")"
+            grep -Fq "versionCode='$((universal_code + abi_codes[$abi]))'" <<< "$badging"
+            grep -Eq "^native-code: '$abi'[[:space:]]*$" <<< "$badging"
             cp "$apk" "release-assets/${base}-${abi}.apk"
           done
 
           universal="${apk_dir}/app-stable-universal-release.apk"
           test -f "$universal"
           "$signer" verify --verbose "$universal"
-          python3 tools/verify_native_dependencies.py \
-            --ndk "${ANDROID_HOME}/ndk/29.0.14206865" "$universal"
-          for lib in libwhiteaesther_core libwhiteaestherchain libwhiteaesther_xray libgojni libtor liblyrebird libsnowflake; do
-            test "$(jar tf "$universal" | grep -c "^lib/.*/${lib}\.so$")" -eq 3
-          done
-          jar tf "$universal" | grep -qF "assets/psiphon_server_entries.txt"
+          badging="$("$aapt" dump badging "$universal")"
+          grep -Fq "versionCode='$universal_code'" <<< "$badging"
 
           dex="$(mktemp -d)"
           unzip -q -o -j "$universal" 'classes*.dex' -d "$dex"
@@ -271,54 +365,155 @@ jobs:
 
           cd release-assets && sha256sum ./*.apk ./*.aab > SHA256SUMS
 
+      - name: Save verified release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-release-assets
+          path: release-assets/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  design:
+    name: Verify design prototype
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Sync latest code from upstream
+        env:
+          UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/WhiteDNS/WhiteAestherMobile.git || true
+          git fetch upstream --tags --force
+          if [[ -n "$UPSTREAM_SHA" ]]; then
+            git checkout -B sync-upstream "$UPSTREAM_SHA"
+          else
+            git checkout -B sync-upstream "$UPSTREAM_TAG"
+          fi
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: design/package-lock.json
+
+      - run: npm --prefix design ci
+
+      - name: Verify Worker parser and relay recovery
+        run: node tools/test_worker.mjs
+
+      - name: Source must stay pure ASCII
+        run: |
+          node -e "const n=[...require('fs').readFileSync('design/src.html','utf8')].filter(c=>c.codePointAt(0)>127).length; if (n) { console.error('design/src.html has ' + n + ' non-ASCII characters'); process.exit(1) }"
+
+      - name: Committed prototype must match its source
+        run: |
+          node design/build.mjs
+          git diff --exit-code -- design/index.html
+
+  publish:
+    name: Publish signed Android release
+    needs: [plan, android, design]
+    if: >-
+      ${{ !cancelled() && needs.android.result == 'success' && needs.design.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-release-assets
+          path: release-assets
+
       - name: Publish the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+          SOURCE_COMMIT: ${{ needs.android.outputs.source_commit }}
+          IS_PRERELEASE: ${{ needs.plan.outputs.is_prerelease }}
+          DRAFT: ${{ inputs.draft }}
+          UPSTREAM_REPO: "WhiteDNS/WhiteAestherMobile"
+          UPSTREAM_URL: "https://github.com/WhiteDNS/WhiteAestherMobile.git"
         run: |
           set -euo pipefail
-          tag="${{ steps.version.outputs.tag }}"
-          title="WhiteAestherMobile ${tag}"
-          is_prerelease="${{ steps.version.outputs.is_prerelease }}"
+          (cd release-assets && sha256sum --check SHA256SUMS)
 
-          if ! git rev-parse "$tag" >/dev/null 2>&1; then
-            git tag "$tag"
-            git push origin "$tag" --force || true
-          fi
-
-          if [ "$is_prerelease" = "true" ]; then
-            RELEASE_FLAGS="--prerelease"
-          else
-            RELEASE_FLAGS="--prerelease=false --latest"
-          fi
-
-          NOTES_FILE="/tmp/upstream_notes.md"
-          upstream_tag="${{ steps.sync.outputs.tag }}"
-          if gh release view "$upstream_tag" -R WhiteDNS/WhiteAestherMobile --json body -q .body > "$NOTES_FILE" 2>/dev/null && [ -s "$NOTES_FILE" ]; then
+          notes_file="/tmp/upstream_notes.md"
+          notes_args=(--generate-notes)
+          if gh release view "$UPSTREAM_TAG" -R "$UPSTREAM_REPO" --json body -q .body > "$notes_file" 2>/dev/null && [[ -s "$notes_file" ]]; then
             echo "Fetched official release notes from upstream."
-          else
-            NOTES_FILE=""
+            notes_args=(--notes-file "$notes_file")
           fi
 
-          if gh release view "$tag" -R "$GH_REPO" >/dev/null 2>&1; then
-            echo "Updating existing release $tag..."
-            gh release edit "$tag" -R "$GH_REPO" --title "$title" $RELEASE_FLAGS ${NOTES_FILE:+--notes-file "$NOTES_FILE"}
-            gh release upload "$tag" release-assets/* -R "$GH_REPO" --clobber
+          release_flags=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            release_flags=(--prerelease --latest=false)
           else
-            echo "Creating new release for $tag with $RELEASE_FLAGS..."
-            if [ -n "$NOTES_FILE" ]; then
-              gh release create "$tag" release-assets/* \
-                -R "$GH_REPO" \
-                --title "$title" \
-                --notes-file "$NOTES_FILE" \
-                $RELEASE_FLAGS
-            else
-              gh release create "$tag" release-assets/* \
-                -R "$GH_REPO" \
-                --title "$title" \
-                --generate-notes \
-                $RELEASE_FLAGS
-            fi
+            release_flags=(--prerelease=false --latest)
           fi
-          echo "Release ${tag} successfully published!"
+
+          title="WhiteAestherMobile ${TAG}"
+
+          if [[ "$DRAFT" == "true" ]]; then
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --target "$GITHUB_SHA" \
+              --title "$title" \
+              "${notes_args[@]}" \
+              "${release_flags[@]}"
+            exit 0
+          fi
+
+          git remote add upstream "$UPSTREAM_URL" || true
+          if git ls-remote --exit-code --tags upstream "refs/tags/$UPSTREAM_TAG" >/dev/null 2>&1; then
+            git fetch --no-tags upstream "refs/tags/$UPSTREAM_TAG"
+          else
+            git fetch --no-tags upstream
+          fi
+
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            remote_sha="$(git ls-remote --tags origin "refs/tags/$TAG^{}" | awk '{print $1}')"
+            if [[ -z "$remote_sha" ]]; then
+              remote_sha="$(git ls-remote --tags origin "refs/tags/$TAG" | awk '{print $1}')"
+            fi
+            if [[ "$remote_sha" != "$SOURCE_COMMIT" ]]; then
+              echo "::error::Tag $TAG already exists on origin and points to a different commit ($remote_sha != $SOURCE_COMMIT)."
+              exit 1
+            fi
+          else
+            git tag "$TAG" "$SOURCE_COMMIT"
+            git push origin "refs/tags/$TAG"
+          fi
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Updating existing release $TAG..."
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$title" "${release_flags[@]}" "${notes_args[@]}"
+            gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            echo "Creating new release for $TAG..."
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "$title" \
+              "${notes_args[@]}" \
+              "${release_flags[@]}"
+          fi
+          echo "Release ${TAG} successfully published!"
